@@ -66,6 +66,7 @@ struct elf_prog {
 	uintptr_t lowerl;
 	uintptr_t upperl;
 	size_t align;
+	bool va_mmap;
 };
 
 /**
