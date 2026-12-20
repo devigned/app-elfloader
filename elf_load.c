@@ -238,6 +238,11 @@ err_out:
 }
 
 #if CONFIG_LIBPOSIX_MMAP
+static inline int elf_mmap_err(void)
+{
+	return (errno > 0) ? -errno : -ENOMEM;
+}
+
 static void elf_unload_vaimg(struct elf_prog *elf_prog)
 {
 	int rc;
@@ -245,7 +250,8 @@ static void elf_unload_vaimg(struct elf_prog *elf_prog)
 	if (elf_prog->vabase) {
 		rc = munmap(elf_prog->vabase, elf_prog->valen);
 		if (unlikely(rc))
-			uk_pr_err("Failed to munmap %s\n", elf_prog->name);
+			uk_pr_err("Failed to munmap %s: %d\n",
+				  elf_prog->name, elf_mmap_err());
 
 		elf_prog->vabase = NULL;
 		elf_prog->start = 0;
@@ -396,9 +402,11 @@ static int elf_load_mmap_filesz_memsz_diff(struct elf_prog *elf_prog,
 				  MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS,
 				  -1, 0);
 	if (unlikely(vastart == (uintptr_t)MAP_FAILED)) {
+		int rc = elf_mmap_err();
+
 		uk_pr_err("Failed to mmap the NOBITS part of phdr at "
-			  "offset %lu\n", phdr->p_offset);
-		return (int)vastart;
+			  "offset %lu: %d\n", phdr->p_offset, rc);
+		return rc;
 	}
 
 	return 0;
@@ -408,8 +416,8 @@ static int elf_load_mmap_filesz_memsz_diff(struct elf_prog *elf_prog,
 static int do_elf_load_fdphdr_0(struct elf_prog *elf_prog,
 				GElf_Phdr *phdr, int fd)
 {
-	uintptr_t vastart, vaend;
-	__sz mmap_len;
+	uintptr_t raw, aligned, vastart, vaend;
+	__sz valen, align, span, lead, trail;
 	int rc;
 
 	/* First start/vabase can't be !0 before loading first PT_LOAD */
@@ -418,48 +426,64 @@ static int do_elf_load_fdphdr_0(struct elf_prog *elf_prog,
 	UK_ASSERT(!(phdr->p_vaddr & (phdr->p_align - 1)));
 	UK_ASSERT(!(phdr->p_paddr & (phdr->p_align - 1)));
 
-	mmap_len = elf_prog->valen + elf_prog->align;
+	valen = UK_PAGING_PAGE_ALIGN_UP(elf_prog->valen);
+	align = MAX(elf_prog->align, (__sz)UK_PAGING_PAGE_SIZE);
+	align = UK_PAGING_PAGE_ALIGN_UP(align);
+	if (unlikely(!valen || valen > __SZ_MAX - align))
+		return -ENOMEM;
+	span = valen + align;
 
-	/* Do a first dummy mmap to pre-allocate a large enough contiguous
-	 * mapping.
+	/* Reserve a contiguous PROT_NONE span and trim only the alignment
+	 * padding so [aligned, aligned + valen) stays mapped under
+	 * MMAP_OWNER() while MAP_FIXED populates each PT_LOAD and .bss tail.
 	 */
-	vastart = (uintptr_t)mmap(NULL, mmap_len,
-				  get_phdr_mmap_prot(phdr),
-				  MAP_PRIVATE | MAP_ANONYMOUS,
-				  -1, 0);
-	if (unlikely(vastart == (uintptr_t)MAP_FAILED)) {
-		uk_pr_err("Failed to mmap dummy area\n");
-		return (int)vastart;
-	}
-
-	/* Now unmap dummy area, since we've fetched the base address of the
-	 * large enough memory area
-	 */
-	rc = munmap((void *)vastart, mmap_len);
-	if (unlikely(rc)) {
-		uk_pr_err("Failed to unmap dummy area\n");
+	raw = (uintptr_t)mmap(NULL, span, PROT_NONE,
+			      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (unlikely(raw == (uintptr_t)MAP_FAILED)) {
+		rc = elf_mmap_err();
+		uk_pr_err("Failed to reserve PIE area: %d\n", rc);
 		return rc;
 	}
 
-	vastart = ALIGN_UP(vastart, elf_prog->align);
-	elf_prog->vabase = (void *)vastart;
+	aligned = ALIGN_UP(raw, align);
+	lead = aligned - raw;
+	if (lead > 0 && unlikely(munmap((void *)raw, lead) != 0)) {
+		rc = elf_mmap_err();
+		(void)munmap((void *)raw, span);
+		uk_pr_err("Failed to trim PIE leading pad: %d\n", rc);
+		return rc;
+	}
+	trail = (raw + span) - (aligned + valen);
+	if (trail > 0 && unlikely(munmap((void *)(aligned + valen), trail) != 0)) {
+		rc = elf_mmap_err();
+		(void)munmap((void *)aligned, span - lead);
+		uk_pr_err("Failed to trim PIE trailing pad: %d\n", rc);
+		return rc;
+	}
+
+	elf_prog->vabase = (void *)aligned;
+	elf_prog->valen = valen;
 	/* We got ehdr.e_entry added initially at the start of elf_load_fd() */
-	elf_prog->entry += (uintptr_t)elf_prog->vabase;
+	elf_prog->entry += aligned;
 
 	uk_pr_debug("%s: Program/Library memory region: 0x%"PRIx64"-0x%"PRIx64"\n",
 		    elf_prog->name,
 		    (uint64_t)elf_prog->vabase,
 		    (uint64_t)elf_prog->vabase + elf_prog->valen);
 
-
-	vastart = (uintptr_t)mmap((void *)vastart + phdr->p_vaddr,
-				  phdr->p_filesz,
-				  get_phdr_mmap_prot(phdr),
-				  MAP_PRIVATE | MAP_FIXED,
-				  fd, phdr->p_offset);
-	if (unlikely(vastart == (uintptr_t)MAP_FAILED)) {
-		uk_pr_err("Failed to mmap first phdr\n");
-		return (int)vastart;
+	if (phdr->p_filesz) {
+		vastart = (uintptr_t)mmap((void *)(aligned + phdr->p_vaddr),
+					  phdr->p_filesz,
+					  get_phdr_mmap_prot(phdr),
+					  MAP_PRIVATE | MAP_FIXED,
+					  fd, phdr->p_offset);
+		if (unlikely(vastart == (uintptr_t)MAP_FAILED)) {
+			rc = elf_mmap_err();
+			uk_pr_err("Failed to mmap first phdr: %d\n", rc);
+			return rc;
+		}
+	} else {
+		vastart = aligned + phdr->p_vaddr;
 	}
 	elf_prog->start = vastart;
 
@@ -529,9 +553,10 @@ static int do_elf_load_fdphdr_not0(struct elf_prog *elf_prog,
 					  MAP_FIXED | MAP_PRIVATE,
 					  fd, phdr->p_offset - delta_p_offset);
 		if (unlikely(vastart == (uintptr_t)MAP_FAILED)) {
-			uk_pr_err("Failed to mmap the phdr at offset %lu\n",
-				  phdr->p_offset);
-			return (int)vastart;
+			rc = elf_mmap_err();
+			uk_pr_err("Failed to mmap the phdr at offset %lu: %d\n",
+				  phdr->p_offset, rc);
+			return rc;
 		}
 
 		vastart += phdr->p_filesz + delta_p_offset;
@@ -638,7 +663,7 @@ static int elf_load_fd(struct elf_prog *elf_prog, Elf *elf, int fd)
 	size_t phnum, phi;
 	GElf_Ehdr ehdr;
 	GElf_Phdr phdr;
-	int ret = -1;
+	int ret = -ENOMEM;
 
 	UK_ASSERT(elf_prog->align && UK_PAGING_PAGE_ALIGNED(elf_prog->align));
 
@@ -728,7 +753,7 @@ static int elf_load_fd(struct elf_prog *elf_prog, Elf *elf, int fd)
 
 		ret = elf_load_fdphdr(elf_prog, &phdr, fd);
 		if (unlikely(ret))
-			return ret;
+			goto err_free_img;
 	}
 
 	return 0;
