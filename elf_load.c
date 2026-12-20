@@ -46,6 +46,8 @@
 #include <libelf.h>
 #include <gelf.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #if CONFIG_HAVE_VFS
@@ -67,6 +69,25 @@
 
 #include "libelf_helper.h"
 #include "elf_prog.h"
+
+#ifndef MAP_ALIGNMENT_SHIFT
+#define MAP_ALIGNMENT_SHIFT 21
+#define MAP_ALIGNMENT_MASK  (0x1fU << MAP_ALIGNMENT_SHIFT)
+#define MAP_ALIGNED(n)      (((unsigned int)(n) & 0x1fU) << MAP_ALIGNMENT_SHIFT)
+#endif /* !MAP_ALIGNMENT_SHIFT */
+
+#ifndef PN_XNUM
+#define PN_XNUM 0xffff
+#endif
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+#define ELF_VFS_HDR_BUFSZ	4096U
+#define ELF_VFS_MAX_PHSZ	(1UL << 20)
+#define ELF_LARGE_PAGE_SHIFT	21U
+#define ELF_LARGE_PAGE_SIZE	(1UL << ELF_LARGE_PAGE_SHIFT)
 
 static int get_phdr_mmap_prot(GElf_Phdr *phdr)
 {
@@ -226,7 +247,8 @@ static int elf_load_parse(struct elf_prog *elf_prog, Elf *elf)
 	/* This should've been set a few lines above. It can't be 0 either
 	 * because it would overlap with the actual Elf Header.
 	 */
-	UK_ASSERT(elf_prog->phdr.off);
+	if (unlikely(!elf_prog->phdr.off))
+		return -ENOEXEC;
 
 	elf_prog->phdr.num = ehdr.e_phnum;
 	elf_prog->phdr.entsize = ehdr.e_phentsize;
@@ -248,10 +270,15 @@ static void elf_unload_vaimg(struct elf_prog *elf_prog)
 	int rc;
 
 	if (elf_prog->vabase) {
-		rc = munmap(elf_prog->vabase, elf_prog->valen);
-		if (unlikely(rc))
-			uk_pr_err("Failed to munmap %s: %d\n",
-				  elf_prog->name, elf_mmap_err());
+		if (elf_prog->va_mmap) {
+			rc = munmap(elf_prog->vabase, elf_prog->valen);
+			if (unlikely(rc))
+				uk_pr_err("Failed to munmap %s: %d\n",
+					  elf_prog->name, elf_mmap_err());
+			elf_prog->va_mmap = false;
+		} else {
+			uk_free(elf_prog->a, elf_prog->vabase);
+		}
 
 		elf_prog->vabase = NULL;
 		elf_prog->start = 0;
@@ -417,26 +444,64 @@ static int do_elf_load_fdphdr_0(struct elf_prog *elf_prog,
 				GElf_Phdr *phdr, int fd)
 {
 	uintptr_t raw, aligned, vastart, vaend;
+	uint64_t delta_p_offset;
 	__sz valen, align, span, lead, trail;
 	int rc;
 
 	/* First start/vabase can't be !0 before loading first PT_LOAD */
 	UK_ASSERT(!elf_prog->start && !elf_prog->vabase && phdr);
-	/* PT_LOAD p_vaddr/p_paddr must be multiple of page size */
-	UK_ASSERT(!(phdr->p_vaddr & (phdr->p_align - 1)));
-	UK_ASSERT(!(phdr->p_paddr & (phdr->p_align - 1)));
+
+	delta_p_offset = phdr->p_vaddr -
+			 UK_PAGING_PAGE_ALIGN_DOWN(phdr->p_vaddr);
+	if (unlikely(phdr->p_offset < delta_p_offset))
+		return -ENOEXEC;
 
 	valen = UK_PAGING_PAGE_ALIGN_UP(elf_prog->valen);
 	align = MAX(elf_prog->align, (__sz)UK_PAGING_PAGE_SIZE);
 	align = UK_PAGING_PAGE_ALIGN_UP(align);
+	if (valen >= ELF_LARGE_PAGE_SIZE && align < ELF_LARGE_PAGE_SIZE)
+		align = ELF_LARGE_PAGE_SIZE;
 	if (unlikely(!valen || valen > __SZ_MAX - align))
 		return -ENOMEM;
-	span = valen + align;
 
-	/* Reserve a contiguous PROT_NONE span and trim only the alignment
-	 * padding so [aligned, aligned + valen) stays mapped under
-	 * MMAP_OWNER() while MAP_FIXED populates each PT_LOAD and .bss tail.
+	/* Prefer a single aligned reservation so [aligned, aligned + valen)
+	 * is established in one VAS lock acquisition without trim splits,
+	 * falling back to over-map + munmap when MAP_ALIGNED is unsupported.
 	 */
+	if (align == UK_PAGING_PAGE_SIZE) {
+		raw = (uintptr_t)mmap(NULL, valen, PROT_NONE,
+				      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		if (unlikely(raw == (uintptr_t)MAP_FAILED)) {
+			rc = elf_mmap_err();
+			uk_pr_err("Failed to reserve PIE area: %d\n", rc);
+			return rc;
+		}
+		aligned = raw;
+		goto have_reservation;
+	}
+	if ((align & (align - 1)) == 0) {
+		unsigned int shift = (unsigned int)__builtin_ctzl(align);
+
+		if (shift <= 31U) {
+			raw = (uintptr_t)mmap(NULL, valen, PROT_NONE,
+					      MAP_PRIVATE | MAP_ANONYMOUS |
+					      MAP_ALIGNED(shift), -1, 0);
+			if (raw != (uintptr_t)MAP_FAILED) {
+				if ((raw & (align - 1)) == 0) {
+					aligned = raw;
+					goto have_reservation;
+				}
+				(void)munmap((void *)raw, valen);
+			} else if (errno != EINVAL) {
+				rc = elf_mmap_err();
+				uk_pr_err("Failed to reserve PIE area: %d\n",
+					  rc);
+				return rc;
+			}
+		}
+	}
+
+	span = valen + align;
 	raw = (uintptr_t)mmap(NULL, span, PROT_NONE,
 			      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (unlikely(raw == (uintptr_t)MAP_FAILED)) {
@@ -461,9 +526,11 @@ static int do_elf_load_fdphdr_0(struct elf_prog *elf_prog,
 		return rc;
 	}
 
+have_reservation:
 	elf_prog->vabase = (void *)aligned;
 	elf_prog->valen = valen;
-	/* We got ehdr.e_entry added initially at the start of elf_load_fd() */
+	elf_prog->va_mmap = true;
+	/* We got ehdr.e_entry added initially at the start of load */
 	elf_prog->entry += aligned;
 
 	uk_pr_debug("%s: Program/Library memory region: 0x%"PRIx64"-0x%"PRIx64"\n",
@@ -472,32 +539,37 @@ static int do_elf_load_fdphdr_0(struct elf_prog *elf_prog,
 		    (uint64_t)elf_prog->vabase + elf_prog->valen);
 
 	if (phdr->p_filesz) {
-		vastart = (uintptr_t)mmap((void *)(aligned + phdr->p_vaddr),
-					  phdr->p_filesz,
+		void *seg_addr = (void *)UK_PAGING_PAGE_ALIGN_DOWN(
+			aligned + phdr->p_vaddr);
+
+		vastart = (uintptr_t)mmap(seg_addr,
+					  phdr->p_filesz + delta_p_offset,
 					  get_phdr_mmap_prot(phdr),
 					  MAP_PRIVATE | MAP_FIXED,
-					  fd, phdr->p_offset);
+					  fd,
+					  phdr->p_offset - delta_p_offset);
 		if (unlikely(vastart == (uintptr_t)MAP_FAILED)) {
 			rc = elf_mmap_err();
 			uk_pr_err("Failed to mmap first phdr: %d\n", rc);
 			return rc;
 		}
+		elf_prog->start = vastart;
+		vastart += phdr->p_filesz + delta_p_offset;
+		vaend = UK_PAGING_PAGE_ALIGN_UP(vastart + (phdr->p_memsz -
+							   phdr->p_filesz));
 	} else {
-		vastart = aligned + phdr->p_vaddr;
+		vastart = UK_PAGING_PAGE_ALIGN_DOWN(aligned + phdr->p_vaddr);
+		elf_prog->start = vastart;
+		vaend = UK_PAGING_PAGE_ALIGN_UP(vastart + phdr->p_memsz +
+						delta_p_offset);
 	}
-	elf_prog->start = vastart;
 
-	uk_pr_debug("%s: Memory mapped 0x%"PRIx64" - 0x%"PRIx64" to 0x%"PRIx64" - 0x%"PRIx64"\n",
+	uk_pr_debug("%s: Memory mapped 0x%"PRIx64" - 0x%"PRIx64"\n",
 		    elf_prog->name,
-		    (uint64_t)phdr->p_offset,
-		    (uint64_t)phdr->p_offset + phdr->p_filesz,
-		    (uint64_t)vastart,
-		    (uint64_t)vastart + (uint64_t)phdr->p_filesz);
+		    (uint64_t)elf_prog->start,
+		    (uint64_t)vastart);
 
 	/* mmap anonymously what we are left if memsz > filesz */
-	vastart += phdr->p_filesz;
-	vaend = UK_PAGING_PAGE_ALIGN_UP(vastart + (phdr->p_memsz -
-						   phdr->p_filesz));
 	if (vaend > vastart) {
 		rc = elf_load_mmap_filesz_memsz_diff(elf_prog, phdr,
 						     vastart, vaend);
@@ -658,111 +730,297 @@ static int elf_load_fdphdr(struct elf_prog *elf_prog, GElf_Phdr *phdr, int fd)
 }
 #endif /* !CONFIG_LIBPOSIX_MMAP */
 
-static int elf_load_fd(struct elf_prog *elf_prog, Elf *elf, int fd)
+static int elf_vfs_pread(int fd, void *dst, size_t len, off_t off, size_t *got)
 {
-	size_t phnum, phi;
-	GElf_Ehdr ehdr;
-	GElf_Phdr phdr;
-	int ret = -ENOMEM;
+	char *p = (char *)dst;
+	size_t total = 0;
 
-	UK_ASSERT(elf_prog->align && UK_PAGING_PAGE_ALIGNED(elf_prog->align));
+	while (total < len) {
+		ssize_t rc = pread(fd, p + total, len - total,
+				   off + (off_t)total);
 
-	if (unlikely(gelf_getehdr(elf, &ehdr) == NULL)) {
-		elferr_err("%s: Failed to get executable header",
-			   elf_prog->name);
-		ret = -ENOEXEC;
-		goto err_out;
+		if (unlikely(rc < 0)) {
+			if (errno == EINTR)
+				continue;
+			return (errno > 0) ? -errno : -EIO;
+		}
+		if (rc == 0)
+			break;
+		total += (size_t)rc;
+	}
+	*got = total;
+	return 0;
+}
+
+static int elf_vfs_pread_exact(int fd, void *dst, size_t len, off_t off)
+{
+	size_t got = 0;
+	int rc = elf_vfs_pread(fd, dst, len, off, &got);
+
+	if (unlikely(rc < 0))
+		return rc;
+	if (unlikely(got != len))
+		return -ENOEXEC;
+	return 0;
+}
+
+static int elf_vfs_parse_and_load(struct elf_prog *elf_prog, int fd,
+				  bool nointerp)
+{
+	uint8_t hdr_buf[ELF_VFS_HDR_BUFSZ];
+	uint8_t *phdr_alloc = NULL;
+	const uint8_t *phdr_bytes;
+	Elf64_Ehdr ehdr;
+	GElf_Phdr phdr, interp_phdr;
+	size_t got = 0, phsz, phi, nload = 0;
+	int ret;
+
+	ret = elf_vfs_pread(fd, hdr_buf, sizeof(hdr_buf), 0, &got);
+	if (unlikely(ret < 0))
+		return ret;
+	if (unlikely(got < sizeof(Elf64_Ehdr)))
+		return -ENOEXEC;
+
+	memcpy(&ehdr, hdr_buf, sizeof(ehdr));
+	if (unlikely(ehdr.e_ident[EI_MAG0] != ELFMAG0 ||
+		     ehdr.e_ident[EI_MAG1] != ELFMAG1 ||
+		     ehdr.e_ident[EI_MAG2] != ELFMAG2 ||
+		     ehdr.e_ident[EI_MAG3] != ELFMAG3 ||
+		     ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+		     ehdr.e_ident[EI_DATA] != ELFDATA2LSB ||
+		     ehdr.e_ident[EI_VERSION] != EV_CURRENT ||
+		     ehdr.e_version != EV_CURRENT))
+		return -ENOEXEC;
+
+	if (unlikely(ehdr.e_ident[EI_OSABI] != ELFOSABI_LINUX &&
+		     ehdr.e_ident[EI_OSABI] != ELFOSABI_NONE))
+		return -ENOEXEC;
+
+#if CONFIG_ARCH_X86_64
+	if (unlikely(ehdr.e_machine != EM_X86_64))
+		return -ENOEXEC;
+#elif CONFIG_ARCH_ARM_64
+	if (unlikely(ehdr.e_machine != EM_AARCH64))
+		return -ENOEXEC;
+#else
+#error "Unsupported machine type"
+#endif
+
+	if (unlikely(ehdr.e_type != ET_DYN))
+		return -ENOEXEC;
+	if (unlikely(ehdr.e_ehsize < sizeof(Elf64_Ehdr) ||
+		     ehdr.e_phentsize != sizeof(Elf64_Phdr) ||
+		     ehdr.e_phnum == 0 || ehdr.e_phnum >= PN_XNUM))
+		return -ENOEXEC;
+
+	phsz = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
+	if (unlikely(phsz == 0 || phsz > ELF_VFS_MAX_PHSZ))
+		return -ENOEXEC;
+	if (unlikely(ehdr.e_phoff > (uint64_t)__OFF_MAX ||
+		     (uint64_t)__OFF_MAX - ehdr.e_phoff < phsz ||
+		     ehdr.e_phoff > __SZ_MAX - phsz))
+		return -ENOEXEC;
+
+	if (ehdr.e_phoff + phsz <= got) {
+		phdr_bytes = hdr_buf + (size_t)ehdr.e_phoff;
+	} else {
+		phdr_alloc = uk_malloc(elf_prog->a, phsz);
+		if (unlikely(!phdr_alloc))
+			return -ENOMEM;
+		ret = elf_vfs_pread_exact(fd, phdr_alloc, phsz,
+					  (off_t)ehdr.e_phoff);
+		if (unlikely(ret < 0)) {
+			uk_free(elf_prog->a, phdr_alloc);
+			return ret;
+		}
+		phdr_bytes = phdr_alloc;
 	}
 
+	memset(&interp_phdr, 0, sizeof(interp_phdr));
+	for (phi = 0; phi < ehdr.e_phnum; ++phi) {
+		size_t eff_align;
+		uintptr_t seg_end;
+
+		memcpy(&phdr, phdr_bytes + phi * sizeof(Elf64_Phdr),
+		       sizeof(phdr));
+
+		if (phdr.p_type == PT_INTERP) {
+			if (unlikely(elf_prog->interp.required || nointerp)) {
+				ret = -ENOTSUP;
+				goto out;
+			}
+			if (unlikely(phdr.p_filesz < 2 ||
+				     phdr.p_filesz > PATH_MAX ||
+				     phdr.p_offset > (uint64_t)__OFF_MAX ||
+				     (uint64_t)__OFF_MAX - phdr.p_offset <
+				     phdr.p_filesz)) {
+				ret = -ENOEXEC;
+				goto out;
+			}
+			elf_prog->interp.required = true;
+			interp_phdr = phdr;
+			continue;
+		}
+
+		if (phdr.p_type != PT_LOAD)
+			continue;
+
+		if (unlikely(phdr.p_filesz > phdr.p_memsz)) {
+			ret = -ENOEXEC;
+			goto out;
+		}
+		if (unlikely(phdr.p_memsz > ~(uintptr_t)0 ||
+			     (uintptr_t)phdr.p_vaddr >
+			     ~(uintptr_t)0 - (uintptr_t)phdr.p_memsz ||
+			     phdr.p_filesz > __SZ_MAX - UK_PAGING_PAGE_SIZE ||
+			     phdr.p_offset > (uint64_t)__OFF_MAX ||
+			     (uint64_t)__OFF_MAX - phdr.p_offset <
+			     phdr.p_filesz)) {
+			ret = -ENOEXEC;
+			goto out;
+		}
+		if (unlikely(phdr.p_align > 1 &&
+			     (phdr.p_align & (phdr.p_align - 1)) != 0)) {
+			ret = -ENOEXEC;
+			goto out;
+		}
+		eff_align = MAX((size_t)phdr.p_align,
+				(size_t)UK_PAGING_PAGE_SIZE);
+		if (unlikely(((phdr.p_vaddr - phdr.p_offset) &
+			      (eff_align - 1)) != 0)) {
+			ret = -ENOEXEC;
+			goto out;
+		}
+		if (unlikely(phdr.p_offset <
+			     (phdr.p_vaddr & (UK_PAGING_PAGE_SIZE - 1)))) {
+			ret = -ENOEXEC;
+			goto out;
+		}
+
+		if (elf_prog->align < eff_align)
+			elf_prog->align = eff_align;
+
+		seg_end = (uintptr_t)phdr.p_vaddr + (uintptr_t)phdr.p_memsz;
+		if (nload == 0) {
+			elf_prog->lowerl = (uintptr_t)phdr.p_vaddr;
+			elf_prog->upperl = seg_end;
+		} else {
+			if ((uintptr_t)phdr.p_vaddr < elf_prog->lowerl)
+				elf_prog->lowerl = (uintptr_t)phdr.p_vaddr;
+			if (seg_end > elf_prog->upperl)
+				elf_prog->upperl = seg_end;
+		}
+
+		if (phdr.p_offset <= ehdr.e_phoff &&
+		    ehdr.e_phoff < phdr.p_offset + phdr.p_filesz)
+			elf_prog->phdr.off = (uintptr_t)(ehdr.e_phoff -
+							 phdr.p_offset +
+							 phdr.p_vaddr);
+		nload++;
+	}
+
+	if (unlikely(nload == 0 || !elf_prog->phdr.off ||
+		     elf_prog->upperl == 0 ||
+		     elf_prog->upperl > __SZ_MAX - UK_PAGING_PAGE_SIZE)) {
+		ret = -ENOEXEC;
+		goto out;
+	}
+
+	elf_prog->phdr.num = ehdr.e_phnum;
+	elf_prog->phdr.entsize = ehdr.e_phentsize;
+	elf_prog->valen = UK_PAGING_PAGE_ALIGN_UP(elf_prog->upperl);
+
 #if CONFIG_LIBPOSIX_MMAP
-	/* If we use mmap, let `elf_load_fdphdr` decide the vabase depending
-	 * on what mmap returns. For now we simply set it to what the ELF
-	 * header tells us. Ultimately, `elf_load_fdphdr` will update it for
-	 * us with the new address.
-	 */
-	elf_prog->entry = ehdr.e_entry;
+	elf_prog->entry = (uintptr_t)ehdr.e_entry;
 #else /* !CONFIG_LIBPOSIX_MMAP */
 	elf_prog->vabase = uk_memalign(elf_prog->a, elf_prog->align,
 				       elf_prog->valen);
 	if (unlikely(!elf_prog->vabase)) {
-		uk_pr_debug("%s: Not enough memory to load image (failed to allocate %"PRIu64" bytes)\n",
-			    elf_prog->name, (uint64_t)elf_prog->valen);
 		ret = -ENOMEM;
-		goto err_out;
+		goto out;
 	}
-
-	uk_pr_debug("%s: Program/Library memory region: 0x%"PRIx64"-0x%"PRIx64"\n",
-		    elf_prog->name,
-		    (uint64_t)elf_prog->vabase,
-		    (uint64_t)elf_prog->vabase + elf_prog->valen);
-
-	/* Load segments to allocated memory and set start & entry.
-	 * Unlike in the mmap case, here we already know the vabase, so update
-	 * it now.
-	 */
-	elf_prog->entry = (uintptr_t)elf_prog->vabase + ehdr.e_entry;
+	elf_prog->entry = (uintptr_t)elf_prog->vabase + (uintptr_t)ehdr.e_entry;
 #endif /* !CONFIG_LIBPOSIX_MMAP */
 
-	if (unlikely(elf_getphnum(elf, &phnum) == 0)) {
-		elferr_err("%s: Failed to get number of program headers",
-			   elf_prog->name);
-		ret = -ENOEXEC;
-		goto err_free_img;
-	}
-
-	/* Load path to program interpreter (typically: dynamic linker) */
 	if (elf_prog->interp.required) {
-		for (phi = 0; phi < phnum; ++phi) {
-			if (gelf_getphdr(elf, phi, &phdr) != &phdr) {
-				elferr_warn("%s: Failed to get program header %"PRIu64"\n",
-					    elf_prog->name, (uint64_t) phi);
-				continue;
-			}
-			if (phdr.p_type != PT_INTERP)
-				continue;
-
-			UK_ASSERT(!elf_prog->interp.path);
-
-			elf_prog->interp.path = malloc(phdr.p_filesz);
-			if (!elf_prog->interp.path) {
-				uk_pr_err("%s: Failed to load INTERP path: %s\n",
-					  elf_prog->name, strerror(-ret));
-				goto err_out;
-			}
-
+		elf_prog->interp.path = malloc((size_t)interp_phdr.p_filesz);
+		if (unlikely(!elf_prog->interp.path)) {
+			ret = -ENOMEM;
+			goto err_unload;
+		}
+		if (interp_phdr.p_offset <= __SZ_MAX - interp_phdr.p_filesz &&
+		    interp_phdr.p_offset + interp_phdr.p_filesz <= got) {
 			memcpy(elf_prog->interp.path,
-			       &elf->e_rawfile[phdr.p_offset], phdr.p_filesz);
-
-			/* Enforce zero termination, this should normally
-			 * be the case with the PT_INTERP section content.
-			 * We are playing safe here.
-			 */
-			elf_prog->interp.path[phdr.p_filesz - 1] = '\0';
-			break;
+			       hdr_buf + (size_t)interp_phdr.p_offset,
+			       (size_t)interp_phdr.p_filesz);
+		} else {
+			ret = elf_vfs_pread_exact(fd, elf_prog->interp.path,
+						  (size_t)interp_phdr.p_filesz,
+						  (off_t)interp_phdr.p_offset);
+			if (unlikely(ret < 0))
+				goto err_unload;
+		}
+		elf_prog->interp.path[interp_phdr.p_filesz - 1] = '\0';
+		if (unlikely(elf_prog->interp.path[0] == '\0')) {
+			ret = -ENOEXEC;
+			goto err_unload;
 		}
 	}
 
-	for (phi = 0; phi < phnum; ++phi) {
-		if (gelf_getphdr(elf, phi, &phdr) != &phdr) {
-			elferr_warn("%s: Failed to get program header %"PRIu64"\n",
-				    elf_prog->name, (uint64_t) phi);
-			continue;
-		}
+	for (phi = 0; phi < ehdr.e_phnum; ++phi) {
+		memcpy(&phdr, phdr_bytes + phi * sizeof(Elf64_Phdr),
+		       sizeof(phdr));
 		if (phdr.p_type != PT_LOAD)
 			continue;
-
 		ret = elf_load_fdphdr(elf_prog, &phdr, fd);
 		if (unlikely(ret))
-			goto err_free_img;
+			goto err_unload;
 	}
 
-	return 0;
+#if CONFIG_LIBUKVMEM && !CONFIG_LIBPOSIX_MMAP
+	{
+		struct uk_vas *vas = uk_vas_get_active();
 
-err_free_img:
+		if (!PTRISERR(vas)) {
+			for (phi = 0; phi < ehdr.e_phnum; ++phi) {
+				uintptr_t vastart, vaend;
+
+				memcpy(&phdr,
+				       phdr_bytes + phi * sizeof(Elf64_Phdr),
+				       sizeof(phdr));
+				if (phdr.p_type != PT_LOAD)
+					continue;
+				vastart = UK_PAGING_PAGE_ALIGN_DOWN(
+					(uintptr_t)phdr.p_vaddr +
+					(uintptr_t)elf_prog->vabase);
+				vaend = UK_PAGING_PAGE_ALIGN_UP(
+					(uintptr_t)phdr.p_vaddr +
+					(uintptr_t)elf_prog->vabase +
+					(uintptr_t)phdr.p_memsz);
+				(void)uk_vma_set_attr(
+					vas, vastart, vaend - vastart,
+					((phdr.p_flags & PF_R) ?
+					  UK_PAGING_PAGE_ATTR_PROT_READ : 0) |
+					((phdr.p_flags & PF_W) ?
+					  UK_PAGING_PAGE_ATTR_PROT_WRITE : 0) |
+					((phdr.p_flags & PF_X) ?
+					  UK_PAGING_PAGE_ATTR_PROT_EXEC : 0),
+					0);
+			}
+		}
+	}
+#endif /* CONFIG_LIBUKVMEM && !CONFIG_LIBPOSIX_MMAP */
+
+	ret = 0;
+	goto out;
+
+err_unload:
 	elf_unload_vaimg(elf_prog);
 	free(elf_prog->interp.path);
 	elf_prog->interp.path = NULL;
-err_out:
+out:
+	if (phdr_alloc)
+		uk_free(elf_prog->a, phdr_alloc);
 	return ret;
 }
 #endif /* CONFIG_HAVE_VFS */
@@ -845,6 +1103,9 @@ static void elf_unload_ptunprotect(struct elf_prog *elf_prog)
 	struct uk_vas *vas;
 	int ret;
 
+	if (elf_prog->va_mmap || !elf_prog->vabase)
+		return;
+
 	vas = uk_vas_get_active();
 	if (PTRISERR(vas)) {
 		uk_pr_warn("%s: Unable to restore page protections bits.\n",
@@ -868,8 +1129,8 @@ static void elf_unload_ptunprotect(struct elf_prog *elf_prog)
 			  elf_prog->name, ret);
 }
 #else /* !CONFIG_LIBUKVMEM */
-#define elf_load_ptprotect(p, e) ({ 0; })
-#define elf_unload_ptunprotect(p) do {} while (0)
+#define elf_load_ptprotect(p, e) ({ (void)(p); (void)(e); 0; })
+#define elf_unload_ptunprotect(p) do { (void)(p); } while (0)
 #endif /* !CONFIG_LIBUKVMEM */
 
 void elf_prog_free(struct elf_prog *elf_prog)
@@ -964,7 +1225,6 @@ static struct elf_prog *do_elf_load_vfs(struct uk_alloc *a, const char *path,
 	struct stat fd_stat;
 #endif /* CONFIG_APPELFLOADER_VFSEXEC_EXECBIT */
 	struct elf_prog *elf_prog = NULL;
-	Elf *elf;
 	int ret;
 
 	fd = open(path, O_RDONLY);
@@ -994,65 +1254,27 @@ static struct elf_prog *do_elf_load_vfs(struct uk_alloc *a, const char *path,
 	uk_pr_debug("%s: Note, ignoring executable bit state\n", progname);
 #endif /* !CONFIG_APPELFLOADER_VFSEXEC_EXECBIT */
 
-	elf = elf_open(fd);
-	if (unlikely(!elf)) {
-		elferr_err("%s: Failed to initialize ELF parser\n",
-			   progname);
-		ret = -EBUSY;
-		goto err_close_fd;
-	}
-
 	elf_prog = uk_calloc(a, 1, sizeof(*elf_prog));
 	if (unlikely(!elf_prog)) {
 		ret = -ENOMEM;
-		goto err_end_elf;
+		goto err_close_fd;
 	}
 	elf_prog->a = a;
 	elf_prog->name = progname;
 	elf_prog->path = path;
 
-	ret = elf_load_parse(elf_prog, elf);
+	ret = elf_vfs_parse_and_load(elf_prog, fd, nointerp);
 	if (unlikely(ret < 0)) {
-		uk_pr_err("%s: Parsing of ELF image failed: %s (%d)\n",
-			  progname, strerror(-ret), ret);
-		goto err_free_elf_prog;
-	}
-	if (unlikely(nointerp && elf_prog->interp.required)) {
-		uk_pr_err("%s: Requests program interpreter: Unsupported\n",
-			  progname);
-		ret = -ENOTSUP;
+		uk_pr_err("%s: Failed to load ELF %s: %d\n",
+			  progname, path, ret);
 		goto err_free_elf_prog;
 	}
 
-	ret = elf_load_fd(elf_prog, elf, fd);
-	if (unlikely(ret < 0)) {
-		uk_pr_err("%s: Failed to copy the executable: %d\n",
-			  progname, ret);
-		goto err_free_elf_prog;
-	}
-
-	/* This is already ensured by the `mmap` flags */
-#if !CONFIG_LIBPOSIX_MMAP
-	ret = elf_load_ptprotect(elf_prog, elf);
-	if (unlikely(ret < 0)) {
-		uk_pr_err("%s: Failed to set page protection bits: %d\n",
-			  progname, ret);
-		goto err_unload_vaimg;
-	}
-#endif /* !CONFIG_LIBPOSIX_MMAP */
-
-	elf_end(elf);
 	close(fd);
 	return elf_prog;
 
-#if !CONFIG_LIBPOSIX_MMAP
-err_unload_vaimg:
-	elf_unload_vaimg(elf_prog);
-#endif /* !CONFIG_LIBPOSIX_MMAP */
 err_free_elf_prog:
 	uk_free(a, elf_prog);
-err_end_elf:
-	elf_end(elf);
 err_close_fd:
 	close(fd);
 err_out:
