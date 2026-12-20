@@ -76,7 +76,7 @@ static int get_phdr_mmap_prot(GElf_Phdr *phdr)
 		mmap_prot |= PROT_READ;
 	if (phdr->p_flags & PF_W)
 		mmap_prot |= PROT_WRITE;
-	if (phdr->p_flags & PROT_EXEC)
+	if (phdr->p_flags & PF_X)
 		mmap_prot |= PROT_EXEC;
 
 	return mmap_prot;
